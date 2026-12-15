@@ -25,8 +25,8 @@ MAX_MANUAL_HOURS: Final = 366 * 24  # the app caps Manual mode at ~366 days
 MIN_POLL_INTERVAL: Final = 15
 MAX_POLL_INTERVAL: Final = 3600
 
-# Climate temperature bounds (°C). Conservative defaults; revisit vs device limits.
-MIN_TEMP: Final = 5.0
+# Climate temperature bounds (°C): the Comfort setpoint range the app and pyatccala allow.
+MIN_TEMP: Final = 12.0
 MAX_TEMP: Final = 30.0
 TEMP_STEP: Final = 0.5
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import time
+
+import pytest
 from freezegun.api import FrozenDateTimeFactory
 from pytest_homeassistant.common import async_fire_time_changed
 
@@ -17,6 +20,7 @@ from homeassistant.components.climate import (
 )
 from homeassistant.const import ATTR_ENTITY_ID, ATTR_TEMPERATURE
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 
 ENTITY_ID = "climate.living_room"
 
@@ -36,6 +40,9 @@ async def test_entity_state(hass: HomeAssistant, mock_entry, patch_client):
     assert state.attributes["temperature"] == 21.0
     assert state.attributes["hvac_action"] == HVACAction.HEATING
     assert state.attributes["preset_mode"] == "comfort"
+    # The Comfort range pyatccala accepts (12–30 °C).
+    assert state.attributes["min_temp"] == 12
+    assert state.attributes["max_temp"] == 30
 
 
 async def test_set_temperature_writes_comfort(hass: HomeAssistant, mock_entry, patch_client):
@@ -147,3 +154,86 @@ async def test_no_deprecation_warnings(hass: HomeAssistant, mock_entry, caplog):
         if "atc_cala" in r.getMessage() and "deprecated" in r.getMessage()
     ]
     assert not deprecations
+
+
+async def _call(hass: HomeAssistant, service: str, data: dict) -> None:
+    await hass.services.async_call(
+        CLIMATE_DOMAIN, service, {ATTR_ENTITY_ID: ENTITY_ID, **data}, blocking=True
+    )
+
+
+def _min_temp(hass: HomeAssistant) -> float:
+    return hass.states.get(ENTITY_ID).attributes["min_temp"]
+
+
+@pytest.mark.parametrize(
+    ("radiator", "expected"),
+    [
+        ({"IdModoActual": "C"}, 12),
+        # Eco: at most 4.5 °C below Comfort (21 °C in the fixture).
+        ({"IdModoActual": "E"}, 16.5),
+        ({"IdModoActual": "A"}, 7),
+        # Schedule follows the current slot.
+        ({"IdModoActual": "P", **{f"Programacion{d}": "E" * 48 for d in "LMXJVSD"}}, 16.5),
+        ({"IdModoActual": "P", **{f"Programacion{d}": "C" * 48 for d in "LMXJVSD"}}, 12),
+        # Manual mode takes 7 °C, whatever mode is underneath.
+        ({"ModoForzado": True, "TiempoForzado": str(int(time.time()) + 3600)}, 7),
+    ],
+)
+async def test_min_temp_follows_mode(
+    hass: HomeAssistant, mock_entry, patch_client, radiator, expected
+):
+    patch_client._radiator.update(radiator)
+    await _setup(hass, mock_entry)
+    assert _min_temp(hass) == expected
+    assert hass.states.get(ENTITY_ID).attributes["max_temp"] == 30
+
+
+async def test_min_temp_updates_with_mode_and_comfort(
+    hass: HomeAssistant, mock_entry, patch_client, freezer: FrozenDateTimeFactory
+):
+    await _setup(hass, mock_entry)
+    assert _min_temp(hass) == 12
+
+    async def _refresh() -> None:
+        # Back-to-back refresh requests are debounced; let the pending one run.
+        freezer.tick(15)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+
+    # A Comfort change made from Home Assistant moves the Eco limit with it.
+    await _call(hass, SERVICE_SET_TEMPERATURE, {ATTR_TEMPERATURE: 18})
+    await _call(hass, SERVICE_SET_PRESET_MODE, {ATTR_PRESET_MODE: "eco"})
+    await _refresh()
+    assert _min_temp(hass) == 13.5
+
+    # So does a Comfort change made elsewhere (e.g. in the app), on the next poll.
+    patch_client._radiator["TempComfort"] = 20.0
+    freezer.tick(60)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert _min_temp(hass) == 15.5
+
+    await _call(hass, SERVICE_SET_PRESET_MODE, {ATTR_PRESET_MODE: "manual"})
+    await _refresh()
+    assert _min_temp(hass) == 7
+
+    await _call(hass, SERVICE_SET_PRESET_MODE, {ATTR_PRESET_MODE: "comfort"})
+    await _refresh()
+    assert _min_temp(hass) == 12
+
+
+async def test_range_check_uses_current_min_temp(
+    hass: HomeAssistant, mock_entry, patch_client
+):
+    """Home Assistant rejects targets below the current minimum before they reach the cloud."""
+    await _setup(hass, mock_entry)
+    calls = len(patch_client.put_calls)
+    with pytest.raises(ServiceValidationError):
+        await _call(hass, SERVICE_SET_TEMPERATURE, {ATTR_TEMPERATURE: 8})
+    assert len(patch_client.put_calls) == calls
+
+    await _call(hass, SERVICE_SET_PRESET_MODE, {ATTR_PRESET_MODE: "manual"})
+    await hass.async_block_till_done()
+    await _call(hass, SERVICE_SET_TEMPERATURE, {ATTR_TEMPERATURE: 8})
+    assert ("TempForzado", "8") in patch_client.put_calls[-1][1]

@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from pyatccala import AtcCalaConnectionError
+from pyatccala import AtcCalaConnectionError, Radiator
 from pyatccala.const import (
+    ANTIFROST_TEMP,
+    BOOST_MIN_TEMP,
+    COMFORT_MIN_TEMP,
+    ECO_MAX_OFFSET,
     FIELD_ENCENDIDO,
     FIELD_MODE,
     FIELD_MODO_FORZADO,
+    MODE_ANTIFROST,
+    MODE_ECO,
+    MODE_PROGRAM,
+    SLOT_ECO,
 )
 
 from homeassistant.components.climate import (
@@ -18,7 +26,7 @@ from homeassistant.components.climate import (
     HVACMode,
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -70,6 +78,15 @@ class AtcCalaClimate(AtcCalaEntity, ClimateEntity):
         self, coordinator: AtcCalaDataUpdateCoordinator, radiator_id: str
     ) -> None:
         super().__init__(coordinator, radiator_id)
+        self._attr_min_temp = _min_temp(self.radiator)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        # Recompute before the state is written, so the reported limit follows the
+        # mode and Comfort setpoint from the same refresh. Setting _attr_min_temp also
+        # clears Home Assistant's cached min_temp.
+        self._attr_min_temp = _min_temp(self.radiator)
+        super()._handle_coordinator_update()
 
     # -- state (read) --------------------------------------------------------------
 
@@ -174,3 +191,24 @@ class AtcCalaClimate(AtcCalaEntity, ClimateEntity):
         except AtcCalaConnectionError as err:
             raise HomeAssistantError(f"Failed to start Manual mode: {err}") from err
         await self.coordinator.async_request_refresh()
+
+
+def _min_temp(radiator: Radiator | None) -> float:
+    """Lowest target the radiator accepts in what it is doing now.
+
+    Manual mode takes 7 °C, Comfort 12 °C, and Eco sits at most 4.5 °C below Comfort.
+    In the Schedule preset the current slot (Comfort or Eco) decides. Anti-frost is
+    fixed at 7 °C and can't be changed; 7 keeps the shown setpoint inside the range.
+    """
+    if radiator is None:
+        return MIN_TEMP
+    if radiator.boost_active:  # the app's Manual mode
+        return BOOST_MIN_TEMP
+    mode = radiator.mode
+    if mode == MODE_ANTIFROST:
+        return ANTIFROST_TEMP
+    if mode == MODE_PROGRAM:
+        mode = MODE_ECO if radiator.scheduled_slot() == SLOT_ECO else None
+    if mode == MODE_ECO and radiator.temp_comfort is not None:
+        return radiator.temp_comfort - ECO_MAX_OFFSET
+    return COMFORT_MIN_TEMP
